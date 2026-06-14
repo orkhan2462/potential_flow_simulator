@@ -1,0 +1,543 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Potential Flow Superposition Simulator</title>
+    <style>
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+        }
+
+        body {
+            display: flex;
+            height: 100vh;
+            overflow: hidden;
+            background-color: #121212;
+            color: #ffffff;
+        }
+
+        #canvas-container {
+            flex-grow: 1;
+            position: relative;
+            cursor: grab;
+        }
+        
+        #canvas-container:active {
+            cursor: grabbing;
+        }
+
+        canvas {
+            display: block;
+            width: 100%;
+            height: 100%;
+        }
+
+        #control-panel {
+            width: 350px;
+            background-color: #1e1e1e;
+            border-left: 1px solid #333;
+            display: flex;
+            flex-direction: column;
+            overflow-y: auto;
+            padding: 20px;
+            box-shadow: -2px 0 10px rgba(0,0,0,0.5);
+        }
+
+        h2, h3 {
+            color: #4db8ff;
+            margin-bottom: 15px;
+        }
+
+        h2 {
+            font-size: 1.2rem;
+            border-bottom: 1px solid #333;
+            padding-bottom: 10px;
+        }
+
+        h3 {
+            font-size: 1rem;
+            margin-top: 15px;
+            margin-bottom: 10px;
+            color: #e0e0e0;
+        }
+
+        .control-group {
+            margin-bottom: 15px;
+        }
+
+        label {
+            display: block;
+            font-size: 0.85rem;
+            margin-bottom: 5px;
+            color: #cccccc;
+        }
+
+        select, input[type="range"] {
+            width: 100%;
+            padding: 8px;
+            background: #2d2d2d;
+            border: 1px solid #444;
+            color: white;
+            border-radius: 4px;
+            outline: none;
+        }
+
+        select:focus {
+            border-color: #4db8ff;
+        }
+
+        .param-value {
+            float: right;
+            color: #4db8ff;
+            font-weight: bold;
+        }
+
+        .element-card {
+            background-color: #262626;
+            padding: 15px;
+            border-radius: 6px;
+            margin-bottom: 15px;
+            border-left: 3px solid;
+        }
+
+        .border-uniform { border-color: #888; }
+        .border-source { border-color: #ff3366; }
+        .border-doublet { border-color: #bb33ff; }
+        .border-corner { border-color: #33ffaa; }
+
+        .button-reset {
+            margin-top: 10px;
+            padding: 10px;
+            background-color: #4db8ff;
+            color: #000;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+            font-weight: bold;
+            text-align: center;
+        }
+
+        .button-reset:hover {
+            background-color: #3aa6eb;
+        }
+        
+        .drag-hint {
+            font-size: 0.8rem;
+            color: #888;
+            margin-bottom: 15px;
+            font-style: italic;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="canvas-container">
+        <canvas id="flowCanvas"></canvas>
+    </div>
+
+    <div id="control-panel">
+        <h2>Flow Superposition Panel</h2>
+        
+        <div class="control-group">
+            <label for="flowType">Select Target Configuration</label>
+            <select id="flowType">
+                <option value="cylinder">Flow over Cylinder</option>
+                <option value="rankine">Flow over Rankine Oval</option>
+                <option value="corner">Flow in a Corner</option>
+            </select>
+        </div>
+        
+        <p class="drag-hint">Tip: Drag the singularities directly on the canvas to move them!</p>
+
+        <div id="dynamic-controls">
+            </div>
+        
+        <button class="button-reset" id="reset-particles">Refresh Particles</button>
+
+        <div style="margin-top: 20px; color: #888; font-size: 0.8rem; line-height: 1.4;">
+            <p><strong>Complex Potential:</strong> The field is calculated by dynamically summing the complex velocities $\frac{dw}{dz}$ of all active building blocks.</p>
+        </div>
+    </div>
+
+    <script>
+        // --- Canvas Setup ---
+        const canvas = document.getElementById('flowCanvas');
+        const ctx = canvas.getContext('2d');
+        let width, height;
+        const scale = 50; // pixels per simulation unit
+
+        function resizeCanvas() {
+            width = canvas.parentElement.clientWidth;
+            height = canvas.parentElement.clientHeight;
+            canvas.width = width;
+            canvas.height = height;
+        }
+        window.addEventListener('resize', resizeCanvas);
+        resizeCanvas();
+
+        // --- Flow State & Presets ---
+        let elements = [];
+        let draggingElementIndex = null;
+        let hoverElementIndex = null;
+
+        const presets = {
+            cylinder: [
+                { type: 'uniform', U: 1.0, name: 'Uniform Flow', color: '#888' },
+                { type: 'doublet', x: 0, y: 0, kappa: 2.25, name: 'Doublet (creates cylinder)', color: '#bb33ff' }
+            ],
+            rankine: [
+                { type: 'uniform', U: 1.0, name: 'Uniform Flow', color: '#888' },
+                { type: 'source', x: -1.5, y: 0, m: 15, name: 'Source', color: '#ff3366' },
+                { type: 'source', x: 1.5, y: 0, m: -15, name: 'Sink', color: '#3388ff' }
+            ],
+            corner: [
+                { type: 'corner', x: 0, y: 0, A: 0.5, n: 2.0, name: 'Sector Flow Mapping', color: '#33ffaa' }
+            ]
+        };
+
+        // --- Dynamic UI Generation ---
+        function buildControls() {
+            const container = document.getElementById('dynamic-controls');
+            container.innerHTML = '';
+
+            elements.forEach((el, index) => {
+                const card = document.createElement('div');
+                card.className = `element-card border-${el.type === 'source' && el.m < 0 ? 'uniform' : el.type}`;
+                if (el.type === 'source') card.style.borderLeftColor = el.color;
+
+                card.innerHTML = `<h3>${el.name}</h3>`;
+
+                // Helper to build sliders
+                const addSlider = (label, key, min, max, step) => {
+                    const group = document.createElement('div');
+                    group.className = 'control-group';
+                    group.innerHTML = `
+                        <label>${label} <span class="param-value" id="val-${index}-${key}">${parseFloat(el[key]).toFixed(2)}</span></label>
+                        <input type="range" id="slider-${index}-${key}" min="${min}" max="${max}" step="${step}" value="${el[key]}">
+                    `;
+                    card.appendChild(group);
+
+                    // Defer listener attachment
+                    setTimeout(() => {
+                        const slider = document.getElementById(`slider-${index}-${key}`);
+                        slider.addEventListener('input', (e) => {
+                            el[key] = parseFloat(e.target.value);
+                            document.getElementById(`val-${index}-${key}`).innerText = el[key].toFixed(2);
+                            if (key === 'm' && el.type === 'source') {
+                                el.name = el.m >= 0 ? 'Source' : 'Sink';
+                                el.color = el.m >= 0 ? '#ff3366' : '#3388ff';
+                                card.style.borderLeftColor = el.color;
+                                card.querySelector('h3').innerText = el.name;
+                            }
+                        });
+                    }, 0);
+                };
+
+                // Add specific controls based on type
+                if (el.type === 'uniform') {
+                    addSlider('Velocity (U)', 'U', 0.1, 3.0, 0.1);
+                } else if (el.type === 'doublet') {
+                    addSlider('X Position', 'x', -5, 5, 0.1);
+                    addSlider('Y Position', 'y', -5, 5, 0.1);
+                    addSlider('Strength (κ)', 'kappa', 0.5, 5.0, 0.1);
+                } else if (el.type === 'source') {
+                    addSlider('X Position', 'x', -5, 5, 0.1);
+                    addSlider('Y Position', 'y', -5, 5, 0.1);
+                    addSlider('Strength (m)', 'm', -30, 30, 1);
+                } else if (el.type === 'corner') {
+                    addSlider('Vertex X', 'x', -5, 5, 0.1);
+                    addSlider('Vertex Y', 'y', -5, 5, 0.1);
+                    addSlider('Intensity (A)', 'A', 0.1, 2.0, 0.1);
+                    addSlider('Angle Param (n)', 'n', 0.5, 4.0, 0.1);
+                }
+
+                container.appendChild(card);
+            });
+        }
+
+        // --- Interaction Logic (Drag & Drop) ---
+        function getCanvasCoords(physX, physY) {
+            return { x: width/2 + physX * scale, y: height/2 - physY * scale };
+        }
+
+        function getPhysCoords(canvasX, canvasY) {
+            return { x: (canvasX - width/2) / scale, y: -(canvasY - height/2) / scale };
+        }
+
+        canvas.addEventListener('mousemove', (e) => {
+            const rect = canvas.getBoundingClientRect();
+            const mouseX = e.clientX - rect.left;
+            const mouseY = e.clientY - rect.top;
+            const phys = getPhysCoords(mouseX, mouseY);
+
+            if (draggingElementIndex !== null) {
+                let el = elements[draggingElementIndex];
+                el.x = phys.x;
+                el.y = phys.y;
+                
+                // Update UI slider if it exists
+                const sliderX = document.getElementById(`slider-${draggingElementIndex}-x`);
+                const sliderY = document.getElementById(`slider-${draggingElementIndex}-y`);
+                if(sliderX) { sliderX.value = el.x; document.getElementById(`val-${draggingElementIndex}-x`).innerText = el.x.toFixed(2); }
+                if(sliderY) { sliderY.value = el.y; document.getElementById(`val-${draggingElementIndex}-y`).innerText = el.y.toFixed(2); }
+                return;
+            }
+
+            // Hover detection
+            hoverElementIndex = null;
+            let minDist = 0.4; // physical units radius for grab
+            elements.forEach((el, index) => {
+                if (el.x !== undefined && el.y !== undefined) {
+                    const dist = Math.hypot(el.x - phys.x, el.y - phys.y);
+                    if (dist < minDist) {
+                        minDist = dist;
+                        hoverElementIndex = index;
+                    }
+                }
+            });
+            canvas.style.cursor = hoverElementIndex !== null ? 'grab' : 'default';
+        });
+
+        canvas.addEventListener('mousedown', () => {
+            if (hoverElementIndex !== null) {
+                draggingElementIndex = hoverElementIndex;
+                canvas.style.cursor = 'grabbing';
+            }
+        });
+
+        window.addEventListener('mouseup', () => {
+            draggingElementIndex = null;
+            canvas.style.cursor = hoverElementIndex !== null ? 'grab' : 'default';
+        });
+
+        // --- Load Presets ---
+        document.getElementById('flowType').addEventListener('change', (e) => {
+            loadPreset(e.target.value);
+        });
+
+        function loadPreset(presetKey) {
+            // Deep copy to prevent reference mutation
+            elements = JSON.parse(JSON.stringify(presets[presetKey]));
+            buildControls();
+            initParticles();
+        }
+
+        document.getElementById('reset-particles').addEventListener('click', initParticles);
+
+        // --- Velocity Calculation (Superposition) ---
+        function getVelocity(x, y) {
+            let u_total = 0;
+            let v_total = 0;
+
+            for (let el of elements) {
+                if (el.type === 'uniform') {
+                    u_total += el.U;
+                } 
+                else if (el.type === 'source') {
+                    // dw/dz = m / (2*PI * (z - z0))
+                    let dx = x - el.x;
+                    let dy = y - el.y;
+                    let r2 = dx*dx + dy*dy;
+                    if (r2 < 0.01) continue; // Singularity
+                    let factor = (el.m / (2 * Math.PI)) / r2;
+                    u_total += factor * dx;
+                    v_total += factor * dy;
+                }
+                else if (el.type === 'doublet') {
+                    // w(z) = kappa / (z - z0) => dw/dz = -kappa / (z-z0)^2
+                    let dx = x - el.x;
+                    let dy = y - el.y;
+                    let r2 = dx*dx + dy*dy;
+                    if (r2 < 0.01) continue;
+                    let denom = r2 * r2;
+                    u_total += -el.kappa * (dx*dx - dy*dy) / denom;
+                    v_total += -el.kappa * (2 * dx * dy) / denom;
+                }
+                else if (el.type === 'corner') {
+                    // w(z) = A(z-z0)^n. Flow valid roughly for positive angle.
+                    let dx = x - el.x;
+                    let dy = y - el.y;
+                    let r = Math.hypot(dx, dy);
+                    if (r < 0.01) continue;
+                    let theta = Math.atan2(dy, dx);
+                    
+                    // Domain check
+                    if (theta < 0 || theta > Math.PI / el.n) return { u: 0, v: 0 };
+                    
+                    let nm1 = el.n - 1;
+                    let rn1 = Math.pow(r, nm1);
+                    let velX = el.A * el.n * rn1 * Math.cos(nm1 * theta);
+                    let velY = -el.A * el.n * rn1 * Math.sin(nm1 * theta);
+                    u_total += velX;
+                    v_total += velY;
+                }
+            }
+            return { u: u_total, v: v_total };
+        }
+
+        // --- Particle System ---
+        const numParticles = 2500;
+        let particles = [];
+
+        function initParticles() {
+            particles = [];
+            ctx.clearRect(0, 0, width, height);
+            for (let i = 0; i < numParticles; i++) {
+                particles.push(spawnParticle(true)); // true means initial scatter across screen
+            }
+        }
+
+        function spawnParticle(isInitial = false) {
+            const physW = width / scale;
+            const physH = height / scale;
+            let px, py;
+            
+            let isCorner = elements.some(el => el.type === 'corner');
+            
+            if (isCorner) {
+                let cornerEl = elements.find(el => el.type === 'corner');
+                // Spawn within the sector
+                let angle = Math.random() * (Math.PI / cornerEl.n);
+                let r = Math.random() * physW;
+                px = cornerEl.x + r * Math.cos(angle);
+                py = cornerEl.y + r * Math.sin(angle);
+            } else {
+                if (isInitial) {
+                    // Initial load: scatter everywhere so screen isn't empty
+                    px = (Math.random() * physW) - (physW / 2);
+                    py = (Math.random() * physH) - (physH / 2);
+                } else {
+                    // Respawning: start from far left to flow across
+                    px = -(physW / 2) - Math.random(); 
+                    py = (Math.random() * physH) - (physH / 2);
+                }
+            }
+
+            return {
+                x: px, 
+                y: py,
+                age: 0,
+                // Massively increased lifespan so slow particles can cross the screen
+                lifespan: 4000 + Math.random() * 4000 
+            };
+        }
+
+        // --- Render Loop ---
+        function drawSingularities() {
+            elements.forEach((el, index) => {
+                if (el.x === undefined || el.y === undefined) return;
+                
+                const c = getCanvasCoords(el.x, el.y);
+                const isHovered = (index === hoverElementIndex || index === draggingElementIndex);
+
+                ctx.beginPath();
+                
+                if (el.type === 'corner') {
+                    // Draw walls
+                    let angle = Math.PI / el.n;
+                    let length = 2000;
+                    ctx.moveTo(c.x + length, c.y);
+                    ctx.lineTo(c.x, c.y);
+                    ctx.lineTo(c.x + Math.cos(angle)*length, c.y - Math.sin(angle)*length);
+                    ctx.strokeStyle = el.color;
+                    ctx.lineWidth = 4;
+                    ctx.stroke();
+                    ctx.beginPath();
+                }
+
+                ctx.arc(c.x, c.y, isHovered ? 8 : 6, 0, 2 * Math.PI);
+                ctx.fillStyle = el.color;
+                ctx.fill();
+                ctx.strokeStyle = '#ffffff';
+                ctx.lineWidth = isHovered ? 2 : 1;
+                ctx.stroke();
+
+                // Draw approximation of cylinder radius for doublet
+                if (el.type === 'doublet') {
+                    let U_el = elements.find(e => e.type === 'uniform');
+                    if (U_el) {
+                        let R_phys = Math.sqrt(el.kappa / U_el.U);
+                        ctx.beginPath();
+                        ctx.arc(c.x, c.y, R_phys * scale, 0, 2 * Math.PI);
+                        ctx.strokeStyle = 'rgba(187, 51, 255, 0.3)';
+                        ctx.setLineDash([5, 5]);
+                        ctx.stroke();
+                        ctx.setLineDash([]);
+                    }
+                }
+            });
+        }
+
+        function animate() {
+            // Fading trail effect
+            ctx.fillStyle = 'rgba(18, 18, 18, 0.15)';
+            ctx.fillRect(0, 0, width, height);
+
+            const dt = 0.03; 
+            const maxVel = 12;
+
+            ctx.beginPath();
+            ctx.strokeStyle = '#4db8ff';
+            ctx.lineWidth = 1.2;
+
+            const boundX = (width/scale)/2;
+            const boundY = (height/scale)/2;
+
+            for (let i = 0; i < particles.length; i++) {
+                let p = particles[i];
+                let vel = getVelocity(p.x, p.y);
+                
+                let speed = Math.sqrt(vel.u*vel.u + vel.v*vel.v);
+                
+                // Singularity kill check - if speed is insane or close to a point
+                let dead = false;
+                elements.forEach(el => {
+                    if (el.x !== undefined) {
+                        if (Math.hypot(p.x - el.x, p.y - el.y) < 0.1) dead = true;
+                    }
+                });
+
+                if (speed > maxVel) {
+                    vel.u = (vel.u / speed) * maxVel;
+                    vel.v = (vel.v / speed) * maxVel;
+                }
+
+                let nextX = p.x + vel.u * dt;
+                let nextY = p.y + vel.v * dt;
+
+                let c1 = getCanvasCoords(p.x, p.y);
+                let c2 = getCanvasCoords(nextX, nextY);
+
+                if (!dead) {
+                    ctx.moveTo(c1.x, c1.y);
+                    ctx.lineTo(c2.x, c2.y);
+                }
+
+                p.x = nextX;
+                p.y = nextY;
+                p.age++;
+
+                // Death Condition Update: Decreased speed threshold heavily to stop premature aging
+                // out at stagnation points, and reliant heavily on screen bounds now.
+                if (dead || Math.abs(p.x) > boundX + 1 || Math.abs(p.y) > boundY + 1 || p.age > p.lifespan || speed < 0.001) {
+                    particles[i] = spawnParticle(false); // respawn at the starting edges
+                }
+            }
+            ctx.stroke();
+            
+            drawSingularities();
+
+            requestAnimationFrame(animate);
+        }
+
+        // Initialize
+        loadPreset('cylinder');
+        animate();
+
+    </script>
+</body>
+</html>
